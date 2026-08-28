@@ -24,8 +24,13 @@ curl -fsSL https://ardhastudios.com/rudr9/install.sh | bash
 Each role is a Hermes profile with:
 - Isolated config, memory, sessions, and skills
 - Per-profile toolset restrictions (hard authority enforcement)
+- Per-profile guard plugin (blocks calls outside the role's authority matrix)
 - SOUL.md defining identity, authority, and limitations
 - Role-specific skills and MCP servers
+
+**Long-task alerts** (optional): set `TELEGRAM_BOT_TOKEN` and
+`TELEGRAM_HOME_CHANNEL` in `.env`, and the hook pings Telegram when a worker
+session crosses 15 tool calls (configurable via `RUDR9_HOOK_THRESHOLD`).
 
 ## How It Works
 
@@ -54,9 +59,9 @@ The CTO controls ceremony level per feature:
 
 ## Key Features
 
-- **Per-profile tool permissions** — the Planner physically cannot write code (no `file` tool). The Security Auditor physically cannot modify implementation (no `terminal`/`file` write). Authority enforced by tooling, not prompts.
+- **Per-profile tool permissions** — the Planner physically cannot run the terminal; the Security Auditor has no terminal or code execution. Read-only roles keep `file` access so they can actually read the repo, specs, and diffs — the **rudr9-guard** plugin enforces the write boundary instead (blocks `write_file`/`patch`/`code_execution` at the tool-call layer). Authority enforced by tooling, not prompts.
 - **Kanban coordination** — Hermes's built-in Kanban dispatcher handles task assignment, dependency linking (DAG), stale worker reclamation, and auto-blocking on failure. The board is the user-visible dashboard.
-- **rudr9-guard plugin** — belt + suspenders authority enforcement at the tool-call level.
+- **rudr9-guard plugin** — belt + suspenders authority enforcement at the tool-call level. Installed and enabled in **every** profile's plugin directory (Hermes only loads plugins from the active profile's home). Uses the documented block contract (`{"action": "block", "message": ...}`) so the hook actually stops tool calls.
 - **PAUL discipline** — BDD acceptance criteria (Given/When/Then), STATE.md for resumability, SUMMARY.md for forced closure. Scope-adaptive ceremony.
 - **Ponytail** — lazy senior developer philosophy installed on all profiles. Efficiency over over-engineering.
 - **Cost control** — sequential-by-default execution (`max_in_progress_per_profile: 1`), scope-adaptive ceremony, repair loop limits (5 max).

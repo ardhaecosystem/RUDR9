@@ -71,6 +71,68 @@ resolve_assets() {
 # Preflight
 # ============================================================================
 
+# ============================================================================
+# YAML merge helper (safe config edits)
+# ============================================================================
+# Merge a YAML block into a profile config.yaml. If any top-level key in the
+# block already exists, merge via python+yaml instead of appending (appending
+# a duplicate top-level key silently overrides -- or breaks -- existing
+# config). Falls back to append when PyYAML is unavailable.
+merge_config_block() {
+  local cfg="$1" block="$2"
+
+  if [ ! -f "$cfg" ]; then
+    echo "$block" > "$cfg"
+    return 0
+  fi
+
+  # Prefer a python with PyYAML: the hermes venv python has it guaranteed
+  # (hermes itself depends on it) even when system python3 does not.
+  local py=""
+  local hermes_bin hermes_py
+  if command -v hermes >/dev/null 2>&1; then
+    hermes_bin="$(command -v hermes)"
+    if [ -x "$hermes_bin" ]; then
+      hermes_py="$(head -1 "$hermes_bin" 2>/dev/null | sed 's/^#!//')"
+      case "$hermes_py" in
+        *python*) [ -x "$hermes_py" ] && py="$hermes_py" ;;
+      esac
+    fi
+  fi
+  [ -z "$py" ] && py="$(command -v python3 || true)"
+  if [ -z "$py" ]; then
+    echo "⚠ no python found; config NOT modified: $cfg" >&2
+    return 1
+  fi
+
+  local helper="$ASSETS_DIR/scripts/merge_config.py"
+  if [ ! -f "$helper" ]; then
+    echo "⚠ merge helper missing: $helper" >&2
+    return 1
+  fi
+
+  # No-PyYAML fallback: append only when none of the block's top-level keys
+  # already exist — otherwise appending would create duplicate YAML keys.
+  if ! "$py" -c "import yaml" >/dev/null 2>&1; then
+    local keys dup k
+    keys="$(echo "$block" | sed -n 's/^\([a-zA-Z_][a-zA-Z0-9_]*\):.*/\1/p')"
+    dup=0
+    for k in $keys; do
+      grep -qE "^${k}:" "$cfg" && dup=1
+    done
+    if [ "$dup" = 1 ]; then
+      echo "⚠ PyYAML unavailable and config already has $keys — config NOT modified: $cfg" >&2
+      return 1
+    fi
+    printf '%s\n' "$block" >> "$cfg"
+    return 0
+  fi
+
+  "$py" "$helper" "$cfg" "$block"
+}
+
+# Also stop swallowing merge failures in Phase 7's hooks loop.
+
 preflight() {
   echo -e "${CYAN}${BOLD}RUDR9 Installer — Preflight Checks${NC}"
   echo ""
@@ -229,31 +291,24 @@ configure_toolsets() {
   hermes -p default tools disable file 2>/dev/null && echo -e "  ${GREEN}✓ default: file disabled${NC}" || true
   hermes -p default tools disable terminal 2>/dev/null && echo -e "  ${GREEN}✓ default: terminal disabled${NC}" || true
 
-  # Planner: no terminal, no file
-  hermes -p planner tools disable terminal 2>/dev/null && echo -e "  ${GREEN}✓ planner: terminal disabled${NC}" || true
-  hermes -p planner tools disable file 2>/dev/null && echo -e "  ${GREEN}✓ planner: file disabled${NC}" || true
+  # Read-only roles keep the `file` toolset ENABLED so they can actually
+  # read the repo, specs, and diffs. The rudr9-guard plugin (Phase 7)
+  # blocks write_file / patch / code_execution at the tool-call layer
+  # instead — disabling the whole `file` toolset would also remove
+  # read_file/search_files and leave these roles blind.
+  for role in planner architect security reviewer; do
+    hermes -p "$role" tools disable terminal 2>/dev/null && echo -e "  ${GREEN}✓ $role: terminal disabled${NC}" || true
+    hermes -p "$role" tools disable code_execution 2>/dev/null || true
+  done
 
-  # Architect: no terminal, no file write (read is via search_files)
-  hermes -p architect tools disable terminal 2>/dev/null && echo -e "  ${GREEN}✓ architect: terminal disabled${NC}" || true
-  hermes -p architect tools disable file 2>/dev/null && echo -e "  ${GREEN}✓ architect: file disabled${NC}" || true
+  # Performance keeps code_execution for benchmarks, terminal removed.
+  hermes -p performance tools disable terminal 2>/dev/null && echo -e "  ${GREEN}✓ performance: terminal disabled${NC}" || true
 
-  # VCM: terminal enabled (git ops), file disabled
-  hermes -p vcm tools disable file 2>/dev/null && echo -e "  ${GREEN}✓ vcm: file disabled${NC}" || true
+  # VCM: terminal enabled (git ops); file enabled read-only (guard blocks writes).
+  echo -e "  ${GREEN}✓ vcm: git via terminal, read-only file${NC}"
 
   # Builder: terminal + file + code_execution enabled (no restrictions beyond defaults)
   echo -e "  ${GREEN}✓ builder: full implementation tools${NC}"
-
-  # Security: read-only
-  hermes -p security tools disable terminal 2>/dev/null && echo -e "  ${GREEN}✓ security: terminal disabled${NC}" || true
-  hermes -p security tools disable file 2>/dev/null && echo -e "  ${GREEN}✓ security: file disabled${NC}" || true
-
-  # Performance: read-only (code_execution for benchmarks)
-  hermes -p performance tools disable terminal 2>/dev/null && echo -e "  ${GREEN}✓ performance: terminal disabled${NC}" || true
-  hermes -p performance tools disable file 2>/dev/null && echo -e "  ${GREEN}✓ performance: file disabled${NC}" || true
-
-  # Reviewer: read-only
-  hermes -p reviewer tools disable terminal 2>/dev/null && echo -e "  ${GREEN}✓ reviewer: terminal disabled${NC}" || true
-  hermes -p reviewer tools disable file 2>/dev/null && echo -e "  ${GREEN}✓ reviewer: file disabled${NC}" || true
 
   echo ""
 }
@@ -330,8 +385,9 @@ install_mcps() {
     if grep -qw "context7" "$cfg" 2>/dev/null; then
       echo -e "  ${YELLOW}⊘ $role: context7 already configured${NC}"
     else
-      echo "$context7_config" >> "$cfg"
-      echo -e "  ${GREEN}✓ $role: context7 MCP config written${NC}"
+      merge_config_block "$cfg" "$context7_config" && \
+        echo -e "  ${GREEN}✓ $role: context7 MCP merged${NC}" || \
+        echo -e "  ${YELLOW}⚠ $role: context7 MCP write failed${NC}"
     fi
   done
 
@@ -341,8 +397,9 @@ install_mcps() {
     if grep -qw "github" "$cfg" 2>/dev/null; then
       echo -e "  ${YELLOW}⊘ $role: github already configured${NC}"
     else
-      echo "$github_config" >> "$cfg"
-      echo -e "  ${GREEN}✓ $role: github MCP config written${NC}"
+      merge_config_block "$cfg" "$github_config" && \
+        echo -e "  ${GREEN}✓ $role: github MCP merged${NC}" || \
+        echo -e "  ${YELLOW}⚠ $role: github MCP write failed${NC}"
     fi
   done
 
@@ -390,33 +447,62 @@ install_hooks_and_plugin() {
     return
   fi
 
-  # Hooks
-  local hooks_dir="$HERMES_HOME/hooks"
-  mkdir -p "$hooks_dir"
+  # --- Long-task alert hook (Hermes shell hooks, config-driven) ---
+  # Hermes v0.17 has NO directory-based hook discovery and no `agent:step`
+  # event. Shell hooks are declared per-profile in config.yaml under
+  # `hooks:` and run the script with a JSON payload on stdin. We register
+  # post_tool_call (count + alert) and on_session_end (cleanup).
+  local hook_dir="$HERMES_HOME/hooks/rudr9-long-task"
+  mkdir -p "$hook_dir"
+  cp "$ASSETS_DIR/hooks/rudr9-long-task/handler.py" "$hook_dir/handler.py" && \
+    echo -e "  ${GREEN}✓ long-task hook script installed${NC}" || \
+    echo -e "  ${YELLOW}⚠ long-task hook script copy failed${NC}"
 
-  if [ -d "$hooks_dir/rudr9-long-task" ]; then
-    echo -e "  ${YELLOW}⊘ long-task hook already installed${NC}"
-  else
-    cp -r "$ASSETS_DIR/hooks/rudr9-long-task" "$hooks_dir/"
-    echo -e "  ${GREEN}✓ long-task hook installed${NC}"
-  fi
+  local hook_cmd="python3 $hook_dir/handler.py"
+  local hook_block="hooks:
+  post_tool_call:
+    - command: \"$hook_cmd\"
+      timeout: 30
+  on_session_end:
+    - command: \"$hook_cmd\"
+      timeout: 15
+hooks_auto_accept: true"
 
-  # Plugin
-  local plugins_dir="$HERMES_HOME/plugins"
-  mkdir -p "$plugins_dir"
+  # --- Guard plugin: per-profile install + enable ---
+  # Hermes only scans plugins from the ACTIVE profile's home
+  # (get_hermes_home()/plugins). Installing the guard once in the default
+  # home means worker sessions never load it — it must go into EVERY
+  # profile's plugin dir, and be enabled in each profile's own state.
+  for role in default "${PROFILES[@]}"; do
+    local pdir="$(profile_path "$role")/plugins/rudr9-guard"
+    if [ -d "$pdir" ]; then
+      echo -e "  ${YELLOW}⊘ $role: guard already installed${NC}"
+    else
+      mkdir -p "$(dirname "$pdir")"
+      cp -r "$ASSETS_DIR/plugins/rudr9-guard" "$pdir"
+      echo -e "  ${GREEN}✓ $role: guard plugin installed${NC}"
+    fi
 
-  if [ -d "$plugins_dir/rudr9-guard" ]; then
-    echo -e "  ${YELLOW}⊘ rudr9-guard plugin already installed${NC}"
-  else
-    cp -r "$ASSETS_DIR/plugins/rudr9-guard" "$plugins_dir/"
-    echo -e "  ${GREEN}✓ rudr9-guard plugin installed${NC}"
-  fi
+    # hooks block goes into every profile's config too
+    local cfg="$(profile_path "$role")/config.yaml"
+    merge_config_block "$cfg" "$hook_block" || \
+      echo -e "  ${YELLOW}⚠ $role: hooks merge failed${NC}"
+  done
 
-  # Enable plugin
-  hermes plugins enable rudr9-guard 2>/dev/null && \
-    echo -e "  ${GREEN}✓ rudr9-guard plugin enabled${NC}" || \
-    echo -e "  ${YELLOW}⚠ Plugin enable failed (run: hermes plugins enable rudr9-guard)${NC}"
+  # Enable per profile (enable state lives in the profile home)
+  for role in default "${PROFILES[@]}"; do
+    if [ "$role" = "default" ]; then
+      hermes plugins enable rudr9-guard >/dev/null 2>&1 && \
+        echo -e "  ${GREEN}✓ default: guard enabled${NC}" || \
+        echo -e "  ${YELLOW}⚠ default: guard enable failed${NC}"
+    else
+      hermes -p "$role" plugins enable rudr9-guard >/dev/null 2>&1 && \
+        echo -e "  ${GREEN}✓ $role: guard enabled${NC}" || \
+        echo -e "  ${YELLOW}⚠ $role: guard enable failed${NC}"
+    fi
+  done
 
+  echo -e "  ${CYAN}Long-task alerts need TELEGRAM_BOT_TOKEN + TELEGRAM_HOME_CHANNEL in .env (optional)${NC}"
   echo ""
 }
 
@@ -463,13 +549,15 @@ verify_install() {
     warnings=$((warnings + 1))
   fi
 
-  # Check plugin
-  if [ -d "$HERMES_HOME/plugins/rudr9-guard" ]; then
-    echo -e "  ${GREEN}✓ rudr9-guard plugin present${NC}"
-  else
-    echo -e "  ${RED}✗ rudr9-guard plugin missing${NC}"
-    warnings=$((warnings + 1))
-  fi
+  # Check guard plugin in every profile (per-profile install required)
+  for role in default "${PROFILES[@]}"; do
+    if [ -d "$(profile_path "$role")/plugins/rudr9-guard" ]; then
+      echo -e "  ${GREEN}✓ guard plugin: $role${NC}"
+    else
+      echo -e "  ${RED}✗ guard plugin: $role missing${NC}"
+      warnings=$((warnings + 1))
+    fi
+  done
 
   echo ""
 
@@ -537,11 +625,42 @@ uninstall() {
   rm -rf "$HERMES_HOME/hooks/rudr9-long-task" 2>/dev/null && \
     echo -e "  ${GREEN}✓ Removed long-task hook${NC}" || true
 
-  # Remove plugin
-  rm -rf "$HERMES_HOME/plugins/rudr9-guard" 2>/dev/null && \
-    echo -e "  ${GREEN}✓ Removed rudr9-guard plugin${NC}" || true
+  # Remove plugin (from every profile — per-profile install)
+  for role in default "${PROFILES[@]}"; do
+    rm -rf "$(profile_path "$role")/plugins/rudr9-guard" 2>/dev/null || true
+  done
+  echo -e "  ${GREEN}✓ Removed rudr9-guard plugin (all profiles)${NC}"
 
-  # Restore default profile: re-enable tools + restore original SOUL.md
+  # Strip RUDR9-managed keys from profile configs
+  for role in default "${PROFILES[@]}"; do
+    local cfg="$(profile_path "$role")/config.yaml"
+    if [ -f "$cfg" ]; then
+      python3 - "$cfg" <<'INNER_EOF'
+import sys
+try:
+    import yaml
+except ImportError:
+    sys.exit(0)
+cfg = sys.argv[1]
+with open(cfg) as f:
+    data = yaml.safe_load(f) or {}
+data.pop("hooks", None)
+data.pop("hooks_auto_accept", None)
+servers = data.get("mcp_servers")
+if isinstance(servers, dict):
+    servers.pop("context7", None)
+    servers.pop("github", None)
+    if not servers:
+        del data["mcp_servers"]
+with open(cfg, "w") as f:
+    yaml.safe_dump(data, f, sort_keys=False, default_flow_style=False)
+INNER_EOF
+    fi
+  done
+
+  # Remove long-task hook script + alert counters
+  rm -rf "$HERMES_HOME/hooks/rudr9-long-task" 2>/dev/null || true
+  rm -rf "${RUDR9_HOOK_STATE:-$HOME/.cache/rudr9-hooks}" 2>/dev/null || true
   echo -e "  ${YELLOW}Restoring default profile...${NC}"
   hermes -p default tools enable file 2>/dev/null && echo -e "  ${GREEN}✓ default: file re-enabled${NC}" || true
   hermes -p default tools enable terminal 2>/dev/null && echo -e "  ${GREEN}✓ default: terminal re-enabled${NC}" || true
